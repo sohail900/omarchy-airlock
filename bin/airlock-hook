@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# Airlock's PreToolUse bridge.
+#
+# Reads one agent permission request on stdin, hands it to the Omarchy shell,
+# waits for a human (or a rule) to answer, and prints the decision back in the
+# format the calling agent expects.
+#
+# Failure is always a pass-through, never an approval. If the shell is down,
+# the IPC call fails, or the wait times out, this exits 0 printing nothing and
+# the agent falls back to asking in its own pane exactly as it does today.
+# Airlock can stop working; it cannot silently widen your permissions.
+#
+# Usage: airlock-hook [claude|codex|opencode]
+
+set -uo pipefail
+
+agent="${1:-claude}"
+timeout_seconds="${AIRLOCK_TIMEOUT:-300}"
+poll_interval="${AIRLOCK_POLL_INTERVAL:-0.2}"
+
+passthrough() { exit 0; }
+
+command -v jq >/dev/null 2>&1 || passthrough
+command -v omarchy-shell >/dev/null 2>&1 || passthrough
+
+input="$(cat)" || passthrough
+[ -n "$input" ] || passthrough
+
+tool="$(printf '%s' "$input" | jq -r '.tool_name // ""' 2>/dev/null)" || passthrough
+[ -n "$tool" ] || passthrough
+
+cwd="$(printf '%s' "$input" | jq -r '.cwd // ""' 2>/dev/null)"
+session="$(printf '%s' "$input" | jq -r '.session_id // ""' 2>/dev/null)"
+mode="$(printf '%s' "$input" | jq -r '.permission_mode // ""' 2>/dev/null)"
+
+# Where the agent is sitting, so the panel's `e` key can go there.
+pane=""
+pane_kind=""
+if [ -n "${HERDR_PANE_ID:-}" ]; then
+  pane="$HERDR_PANE_ID"
+  pane_kind="herdr"
+elif [ -n "${TMUX_PANE:-}" ]; then
+  pane="$TMUX_PANE"
+  pane_kind="tmux"
+fi
+
+# Tell the panel this session exists and what mode it is running in. This
+# happens for every event, including the auto-mode ones that return below --
+# an agent running unsupervised asks for nothing, so announcing itself here is
+# the only way it stays visible. Backgrounded and detached: the roster is a
+# nicety and must never add latency to the agent's tool call.
+seen_payload="$(jq -n -c \
+  --arg agent "$agent" \
+  --arg session "$session" \
+  --arg cwd "$cwd" \
+  --arg mode "$mode" \
+  --arg pane "$pane" \
+  --arg paneKind "$pane_kind" \
+  '{ agent: $agent, session: $session, cwd: $cwd, mode: $mode, pane: $pane, paneKind: $paneKind }' 2>/dev/null)"
+if [ -n "$seen_payload" ]; then
+  (omarchy-shell -q airlock seen "$seen_payload" >/dev/null 2>&1 &) 2>/dev/null || true
+fi
+
+# The user has already said they do not want to be asked. Honour that rather
+# than reintroducing a prompt they explicitly turned off -- but only after the
+# session has been announced, so the panel can still show it running.
+case "$mode" in
+  bypassPermissions | dontAsk) passthrough ;;
+esac
+
+request_id="$$-$(date +%s%N 2>/dev/null || date +%s)"
+
+payload="$(printf '%s' "$input" | jq -c \
+  --arg id "$request_id" \
+  --arg agent "$agent" \
+  --arg pane "$pane" \
+  --arg paneKind "$pane_kind" \
+  '{
+     id: $id,
+     agent: $agent,
+     tool: (.tool_name // ""),
+     input: (.tool_input // {}),
+     cwd: (.cwd // ""),
+     session: (.session_id // ""),
+     mode: (.permission_mode // "default"),
+     pane: $pane,
+     paneKind: $paneKind
+   }' 2>/dev/null)" || passthrough
+[ -n "$payload" ] || passthrough
+
+response_file="$(mktemp "${TMPDIR:-/tmp}/airlock-response.XXXXXX")" || passthrough
+done_file="$(mktemp "${TMPDIR:-/tmp}/airlock-done.XXXXXX")" || passthrough
+# mktemp creates the done file; the shell's completion signal is it existing
+# with content, so start it absent.
+rm -f "$done_file"
+
+cleaned_up=0
+cleanup() {
+  [ "$cleaned_up" = "1" ] && return 0
+  cleaned_up=1
+  # Never leave a card in the overlay for an agent that has already gone away.
+  omarchy-shell -q airlock cancel "$request_id" >/dev/null 2>&1 || true
+  rm -f "$response_file" "$done_file" 2>/dev/null || true
+}
+# A signal trap runs the handler and then *resumes* the script, so the poll
+# loop below would keep spinning for an agent that is already gone. Signals
+# have to exit explicitly; EXIT alone would never fire on a kill.
+trap 'cleanup; exit 0' HUP INT TERM
+trap cleanup EXIT
+
+omarchy-shell airlock request "$payload" "$response_file" "$done_file" >/dev/null 2>&1 || passthrough
+
+waited=0
+while [ ! -e "$done_file" ]; do
+  sleep "$poll_interval"
+  waited="$(awk -v w="$waited" -v p="$poll_interval" 'BEGIN { print w + p }')"
+  if awk -v w="$waited" -v t="$timeout_seconds" 'BEGIN { exit !(w >= t) }'; then
+    passthrough
+  fi
+done
+
+decision="$(sed -n '1p' "$response_file" 2>/dev/null)"
+reason="$(sed -n '2p' "$response_file" 2>/dev/null)"
+[ -n "$decision" ] || passthrough
+[ -n "$reason" ] || reason="decided in Airlock"
+
+case "$decision" in
+  allow | deny) ;;
+  *) passthrough ;;
+esac
+
+case "$agent" in
+  claude)
+    jq -n --arg d "$decision" --arg r "$reason" \
+      '{ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: $d, permissionDecisionReason: $r } }'
+    ;;
+  *)
+    # Generic contract for agents driven by exit status: 0 allows, 2 blocks
+    # with the reason on stderr.
+    if [ "$decision" = "deny" ]; then
+      printf '%s\n' "$reason" >&2
+      exit 2
+    fi
+    ;;
+esac
+
+exit 0

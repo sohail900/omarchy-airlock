@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Airlock command line: inspect the queue, wire agents up, check the plumbing.
+
+set -uo pipefail
+
+PLUGIN_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+HOOK="$PLUGIN_DIR/bin/airlock-hook"
+CLAUDE_SETTINGS="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
+RULES="$HOME/.config/omarchy/airlock/rules.json"
+QUEUE="$HOME/.local/state/omarchy/airlock/queue.json"
+LOG="$HOME/.local/state/omarchy/airlock/decisions.log"
+
+die() { printf '%s\n' "$1" >&2; exit 1; }
+
+usage() {
+  cat <<USAGE
+Usage: airlock <command>
+
+  status         What is waiting right now
+  agents         Which agents are running, and in what mode
+  allow          Approve the selected request
+  deny           Reject the selected request
+  open           Open the queue overlay
+  rules          Print the active rules file
+  log            Recent decisions
+  install-hooks  Route Claude Code permission prompts through Airlock
+  remove-hooks   Put Claude Code back the way it was
+  doctor         Check every moving part
+
+Rules live in $RULES
+USAGE
+}
+
+require_jq() { command -v jq >/dev/null 2>&1 || die "airlock needs jq"; }
+
+cmd_status() {
+  omarchy-shell airlock status 2>/dev/null || die "omarchy-shell is not running"
+}
+
+cmd_open() { omarchy-shell airlock open >/dev/null 2>&1 || die "omarchy-shell is not running"; }
+
+cmd_rules() {
+  [ -f "$RULES" ] || die "no rules file yet; enable the plugin once to write the defaults"
+  cat "$RULES"
+}
+
+cmd_log() {
+  [ -f "$LOG" ] || { echo "no decisions recorded yet"; return 0; }
+  tail -n "${1:-20}" "$LOG"
+}
+
+cmd_install_hooks() {
+  require_jq
+  [ -x "$HOOK" ] || die "hook script is missing or not executable: $HOOK"
+  mkdir -p "$(dirname "$CLAUDE_SETTINGS")"
+  [ -f "$CLAUDE_SETTINGS" ] || printf '{}\n' >"$CLAUDE_SETTINGS"
+
+  local backup
+  backup="$CLAUDE_SETTINGS.airlock-backup.$(date +%s)"
+  cp "$CLAUDE_SETTINGS" "$backup" || die "could not back up $CLAUDE_SETTINGS"
+
+  local updated
+  updated="$(jq --arg cmd "$HOOK claude" '
+    .hooks //= {}
+    | .hooks.PreToolUse //= []
+    | .hooks.PreToolUse |= (map(select(
+        (.hooks // []) | any(.command // "" | test("airlock-hook")) | not
+      )))
+    | .hooks.PreToolUse += [{
+        matcher: "Bash|Edit|Write|NotebookEdit",
+        hooks: [{ type: "command", command: $cmd, timeout: 600 }]
+      }]
+  ' "$CLAUDE_SETTINGS")" || die "could not edit $CLAUDE_SETTINGS (left untouched, backup at $backup)"
+
+  printf '%s\n' "$updated" >"$CLAUDE_SETTINGS"
+  echo "Claude Code now asks Airlock first."
+  echo "Backup: $backup"
+  echo "Restart any running Claude Code session to pick it up."
+}
+
+cmd_remove_hooks() {
+  require_jq
+  [ -f "$CLAUDE_SETTINGS" ] || { echo "nothing to remove"; return 0; }
+  local updated
+  updated="$(jq '
+    if .hooks.PreToolUse then
+      .hooks.PreToolUse |= (map(select(
+        (.hooks // []) | any(.command // "" | test("airlock-hook")) | not
+      )))
+      | if (.hooks.PreToolUse | length) == 0 then del(.hooks.PreToolUse) else . end
+    else . end
+  ' "$CLAUDE_SETTINGS")" || die "could not edit $CLAUDE_SETTINGS"
+  printf '%s\n' "$updated" >"$CLAUDE_SETTINGS"
+  echo "Airlock removed from Claude Code hooks."
+}
+
+check() {
+  if eval "$2" >/dev/null 2>&1; then
+    printf '  ok    %s\n' "$1"
+  else
+    printf '  FAIL  %s\n' "$1"
+    FAILED=$((FAILED + 1))
+  fi
+}
+
+cmd_doctor() {
+  FAILED=0
+  echo "Airlock doctor"
+  check "jq is installed" "command -v jq"
+  check "omarchy-shell is on PATH" "command -v omarchy-shell"
+  check "omarchy-shell answers" "omarchy-shell shell ping"
+  check "the airlock IPC target is registered" "omarchy-shell airlock count"
+  check "hook script is executable" "test -x '$HOOK'"
+  check "respond script is executable" "test -x '$PLUGIN_DIR/bin/airlock-respond'"
+  check "rules file exists" "test -f '$RULES'"
+  check "rules file is valid json" "jq -e . '$RULES'"
+  check "Claude Code hook is installed" "jq -e '[.hooks.PreToolUse[]?.hooks[]?.command // \"\"] | any(test(\"airlock-hook\"))' '$CLAUDE_SETTINGS'"
+  if [ "$FAILED" -eq 0 ]; then
+    echo "everything checks out"
+  else
+    echo "$FAILED check(s) failed"
+    return 1
+  fi
+}
+
+case "${1:-}" in
+  status) cmd_status ;;
+  agents) omarchy-shell airlock agents 2>/dev/null || die "omarchy-shell is not running" ;;
+  allow) omarchy-shell airlock decide allow 2>/dev/null || die "omarchy-shell is not running" ;;
+  deny) omarchy-shell airlock decide deny 2>/dev/null || die "omarchy-shell is not running" ;;
+  open) cmd_open ;;
+  rules) cmd_rules ;;
+  log) shift; cmd_log "${1:-20}" ;;
+  install-hooks) cmd_install_hooks ;;
+  remove-hooks) cmd_remove_hooks ;;
+  doctor) cmd_doctor ;;
+  -h | --help | help | "") usage ;;
+  *) usage; exit 1 ;;
+esac

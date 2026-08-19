@@ -1,0 +1,35 @@
+#!/bin/sh
+# Writes one decision back to a waiting agent hook.
+#
+# Called by the shell with fixed positional arguments so nothing the agent
+# sent is ever interpreted as shell syntax. The done-file is touched last:
+# the hook polls for it, so it must not appear before the decision it
+# announces is readable.
+
+set -eu
+
+response_file="${1:-}"
+done_file="${2:-}"
+decision="${3:-}"
+reason="${4:-}"
+log_file="${5:-}"
+agent="${6:-}"
+tool="${7:-}"
+subject="${8:-}"
+
+[ -n "$response_file" ] || exit 1
+[ -n "$done_file" ] || exit 1
+
+case "$decision" in
+  allow | deny | escalate) ;;
+  *) decision="escalate"; reason="Airlock sent an unrecognized decision" ;;
+esac
+
+printf '%s\n%s\n' "$decision" "$reason" >"$response_file"
+
+if [ -n "$log_file" ]; then
+  printf '%s\t%s\t%s\t%s\t%s\n' \
+    "$(date -Is)" "$decision" "$agent" "$tool" "$subject" >>"$log_file" 2>/dev/null || true
+fi
+
+: >"$done_file"

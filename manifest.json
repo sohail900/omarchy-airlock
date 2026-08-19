@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.sohail900.airlock",
+  "name": "Airlock",
+  "version": "1.0.0",
+  "author": "sohail900",
+  "license": "MIT",
+  "description": "A permission agent for coding agents. Claude Code, Codex, and OpenCode ask for approval in one native Omarchy overlay instead of in whichever pane you are not looking at.",
+  "kinds": ["service", "bar-widget"],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Airlock",
+    "description": "Pending agent approvals, with a queue you can clear from anywhere.",
+    "category": "AI",
+    "aliases": ["airlock", "agent-approvals"],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "hideWhenEmpty": false,
+      "autoOpenOverlay": true,
+      "urgentAfterSec": 60
+    },
+    "schema": [
+      { "key": "hideWhenEmpty", "type": "boolean", "label": "Hide the icon when nothing is waiting", "defaultValue": false },
+      { "key": "autoOpenOverlay", "type": "boolean", "label": "Open the queue automatically on the first request", "defaultValue": true },
+      { "key": "urgentAfterSec", "type": "integer", "label": "Mark a request urgent after (seconds)", "min": 10, "max": 3600, "step": 10, "defaultValue": 60 }
+    ]
+  }
+}
